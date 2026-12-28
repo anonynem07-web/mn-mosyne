@@ -8,9 +8,8 @@
 <meta name="color-scheme" content="light dark">
 <script>(function(){try{var p=localStorage.getItem('fiches_theme_v1')||'auto';var d=p==='dark'||(p==='auto'&&window.matchMedia&&matchMedia('(prefers-color-scheme: dark)').matches);document.documentElement.setAttribute('data-theme',d?'dark':'light');var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',d?'#171310':'#3E3226');}catch(e){}})();</script>
 <link rel="manifest" href="manifest.json">
-<link rel="icon" type="image/png" sizes="32x32" href="icon-32.png">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
-<link rel="apple-touch-icon" sizes="180x180" href="icon-180.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icon-192.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,600;1,6..72,500&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -795,13 +794,36 @@ const LS_PREF_BY_SCOPE = 'fiches_pref_by_scope_v1';
 const LS_DAILY = 'fiches_daily_stats_v1';
 
 function loadJSON(key, fallback){ try{ const r = localStorage.getItem(key); return r ? JSON.parse(r) : fallback; }catch(e){ return fallback; } }
-function saveJSON(key, val){ try{ localStorage.setItem(key, JSON.stringify(val)); }catch(e){} }
+let saveErrorShown = false;
+function saveJSON(key, val){
+  try{ localStorage.setItem(key, JSON.stringify(val)); }
+  catch(e){
+    if(!saveErrorShown){ saveErrorShown = true; alert('Enregistrement impossible (stockage plein ou bloqué). Exportez une sauvegarde maintenant.'); }
+  }
+}
 
 let decks = loadJSON(LS_DECKS, {});     // { id: {id, name, folderId, createdAt} }
 let cards = loadJSON(LS_CARDS, {});     // { id: {id, deckId, front, back, interval, repetition, ease, due, important, lastQuality, lastAnsweredAt, createdAt} }
 let folders = loadJSON(LS_FOLDERS, {}); // { id: {id, name, createdAt} }
 let dailyStats = loadJSON(LS_DAILY, {}); // { 'YYYY-MM-DD': {reviews, totalCards, avgMastery} }
 let prefsByScope = loadJSON(LS_PREF_BY_SCOPE, {}); // { 'home' | 'deck:ID' | 'folder:ID': {fb,bf,shuffle,importantOnly} }
+
+// Répare les dossiers devenus leur propre ancêtre (ancien bug de fusion).
+function repairFolders(){
+  let changed = false;
+  Object.values(folders).forEach(f => {
+    const seen = new Set();
+    let cur = f;
+    while(cur && cur.parentId){
+      if(seen.has(cur.id)){ cur.parentId = null; changed = true; break; }
+      seen.add(cur.id);
+      cur = folders[cur.parentId];
+    }
+  });
+  return changed;
+}
+if(repairFolders()) saveJSON(LS_FOLDERS, folders);
+if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
 
 function persistDecks(){ saveJSON(LS_DECKS, decks); }
 function persistCards(){ saveJSON(LS_CARDS, cards); snapshotToday(); }
@@ -1646,8 +1668,8 @@ let editingFolderId = null;
 function populateFolderMergeSelect(excludeId){
   const sel = document.getElementById('folderMergeTarget');
   sel.innerHTML = '';
-  const excluded = new Set(descendantFolderIds(excludeId)); // ne pas fusionner avec soi-même ni un de ses propres sous-dossiers
-  const others = Object.values(folders).filter(f => !excluded.has(f.id));
+  // ni soi-même ni un dossier parent : fusionner un ancêtre dans son descendant créerait un cycle
+  const others = Object.values(folders).filter(f => !descendantFolderIds(f.id).includes(excludeId));
   if(others.length === 0){
     sel.innerHTML = '<option value="">Aucun autre dossier</option>';
     sel.disabled = true;
@@ -1705,7 +1727,7 @@ document.getElementById('doFolderMerge').addEventListener('click', () => {
 function deleteFolder(folderId){
   const f = folders[folderId];
   if(!f) return;
-  if(!confirm(`Supprimer le dossier « ${f.name} » ? Les paquets qu'il contient seront conservés, sans dossier, et ses éventuels sous-dossier.`)) return;
+  if(!confirm(`Supprimer le dossier « ${f.name} » ? Les paquets qu'il contient seront conservés, sans dossier, et ses éventuels sous-dossiers remonteront au premier niveau.`)) return;
   decksInFolder(folderId).forEach(d => { d.folderId = null; });
   childFolders(folderId).forEach(sub => { sub.parentId = null; });
   delete folders[folderId];
@@ -1717,7 +1739,7 @@ function deleteFolder(folderId){
 const modalExport = document.getElementById('modalExport');
 document.getElementById('deckExportBtn').addEventListener('click', () => {
   const arr = cardsForDeck(currentDeckId).sort((a,b)=>a.createdAt-b.createdAt);
-  const text = arr.map(c => `${c.front} : ${c.back}`).join('\n');
+  const text = arr.map(c => `${c.front.replace(/\s*[\t\n]\s*/g, ' ')}\t${c.back.replace(/\t/g, ' ').replace(/\s*\n\s*/g, ' \\ ')}`).join('\n');
   document.getElementById('exportText').value = text;
   modalExport.classList.remove('hidden');
 });
@@ -1756,6 +1778,8 @@ function exportAllData(){
     decks,     // paquets
     cards,     // cartes, avec interval/repetition/ease/due (= la maîtrise de chaque terme)
     dailyStats,// historique d'assiduité / maîtrise / nombre de termes (pour les graphiques)
+    prefsByScope,
+    note: localStorage.getItem(LS_NOTE),
   };
   const text = JSON.stringify(payload, null, 2);
   const blob = new Blob([text], { type:'application/json;charset=utf-8' });
@@ -1796,6 +1820,10 @@ function importAllData(file){
     decks = payload.decks || {};
     cards = payload.cards || {};
     dailyStats = payload.dailyStats || {};
+    repairFolders();
+    // anciennes sauvegardes : on garde la note et les réglages actuels
+    if(payload.prefsByScope){ prefsByScope = payload.prefsByScope; persistPrefsByScope(); }
+    if(typeof payload.note === 'string'){ try{ localStorage.setItem(LS_NOTE, payload.note); }catch(e){} }
     persistFolders();
     persistDecks();
     persistCards();
@@ -1904,6 +1932,8 @@ function updateUndoButton(){
 }
 
 function gradeCurrentCard(quality){
+  if(!cardRevealed || studyIndex >= studyQueue.length) return;
+  cardRevealed = false;
   const item = studyQueue[studyIndex];
   const deckIdOfCard = cards[item.cardId].deckId;
   const prevCardState = { ...cards[item.cardId] };
@@ -2944,7 +2974,8 @@ document.getElementById('editNoteBtn').addEventListener('click', () => {
   document.getElementById('saveNoteBtn').classList.remove('hidden');
 });
 document.getElementById('saveNoteBtn').addEventListener('click', () => {
-  localStorage.setItem(LS_NOTE, document.getElementById('noteInput').value);
+  try{ localStorage.setItem(LS_NOTE, document.getElementById('noteInput').value); }
+  catch(e){ alert('Impossible d\'enregistrer le texte.'); return; }
   showToast('Texte enregistré');
   openNoteModal();
 });
@@ -3325,12 +3356,17 @@ const SAINTS = {
   '12-27':'St Jean, apôtre et évangéliste',
   '12-28':'Saints Innocents',
   '12-29':'St Thomas Becket',
-  '12-30':'Ste Famille',
   '12-31':'St Sylvestre'
 };
 function saintOfDay(){
   const d = new Date();
   const key = String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+  // Sainte Famille : dimanche entre le 26 et le 31 décembre, sinon le 30 (Noël un dimanche)
+  if(d.getMonth() === 11){
+    const christmas = new Date(d.getFullYear(), 11, 25).getDay();
+    const holyFamily = christmas === 0 ? 30 : 32 - christmas;
+    if(d.getDate() === holyFamily) return 'Ste Famille';
+  }
   return SAINTS[key] || 'St Cédric';
 }
 
