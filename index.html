@@ -876,14 +876,15 @@ function daysBetween(a, b){ // b - a en jours (chaînes 'YYYY-MM-DD'); positif s
 // après l'avoir vu la dernière fois est plus facile (donc moins probant) que le réviser une
 // semaine après : sans ce correctif, l'algorithme récompenserait autant les deux, et les
 // intervalles grossiraient artificiellement vite en cas de révisions répétées en avance.
-const EARLY_PENALTY_MAX = 0.35; // jusqu'à -35% d'intervalle si révisée dès le lendemain de la précédente révision
 // Correctif : distinction immédiate entre "difficile", "assez facile" et "facile", avec un écart
 // plus marqué entre "difficile" (PA) et "assez facile" (AA) qu'entre "assez facile" (AA) et
 // "facile" (LA) — PA doit être nettement pénalisé (rester proche de la sanction de NA), tandis
 // que l'écart AA→LA reste plus modéré. On applique un multiplicateur immédiat sur l'intervalle
 // calculé, en plus de l'ajustement du facteur de facilité (qui n'influence que les révisions
 // futures).
-const QUALITY_INTERVAL_MULTIPLIER = { 3: 0.22, 4: 1.0, 5: 1.3 };
+const QUALITY_INTERVAL_MULTIPLIER = { 4: 1.0, 5: 1.3 };
+const HARD_FACTOR = 1.2;          // PA : intervalle précédent x 1,2 (au moins +1 jour)
+const MAX_INTERVAL_DAYS = 365;
 function scheduleCard(card, quality){
   const next = { ...card };
   const today = todayStr();
@@ -892,21 +893,28 @@ function scheduleCard(card, quality){
     next.interval = 0;
     next.due = today;
   } else {
-    let base;
-    if(next.repetition === 0) base = 1;
-    else if(next.repetition === 1) base = 6;
-    else base = next.interval * next.ease;
-
-    base = base * (QUALITY_INTERVAL_MULTIPLIER[quality] !== undefined ? QUALITY_INTERVAL_MULTIPLIER[quality] : 1);
-
-    if(card.due && card.due > today && card.interval > 0){
-      const earlyDays = Math.max(0, daysBetween(today, card.due));
-      const earlyRatio = Math.min(1, earlyDays / card.interval);
-      base = base * (1 - EARLY_PENALTY_MAX * earlyRatio);
-      // Une bonne réponse (AA/LA) donnée en avance ne doit jamais RACCOURCIR l'intervalle acquis.
-      if(quality >= 4) base = Math.max(base, card.interval);
+    const current = next.interval || 0;
+    // jours écoulés depuis la dernière révision, si la carte est révisée en avance
+    const early = current > 0 && card.due && card.due > today;
+    const elapsed = early ? Math.max(0, current - daysBetween(today, card.due)) : current;
+    // réussite le jour même : rien ne change (ni intervalle, ni échéance, ni facilité)
+    if(early && elapsed === 0){
+      next.lastQuality = quality;
+      next.lastAnsweredAt = Date.now();
+      return next;
     }
-    next.interval = Math.max(1, Math.round(base));
+    let base;
+    if(quality === 3) base = current > 0 ? Math.max(current * HARD_FACTOR, current + 1) : 1;
+    else {
+      if(!next.repetition) base = 1;
+      else if(next.repetition === 1) base = 6;
+      else base = current * next.ease;
+      base *= QUALITY_INTERVAL_MULTIPLIER[quality] || 1;
+      base = Math.max(base, current);
+    }
+    // en avance : progression au prorata du temps écoulé
+    if(early) base = current + (base - current) * Math.min(1, elapsed / current);
+    next.interval = Math.min(MAX_INTERVAL_DAYS, Math.max(1, Math.round(base)));
     next.repetition = (next.repetition || 0) + 1;
     next.due = addDaysStr(next.interval);
   }
@@ -924,14 +932,14 @@ function previewInterval(card, quality){
 
 /* ================= maîtrise ================= */
 // Simplification assumée : une carte est considérée "pleinement maîtrisée" (100%) à partir d'un
-// intervalle de 17 jours (choix ajusté), et 0% pour une carte neuve.
+// intervalle de 60 jours, et 0% pour une carte neuve.
 // C'est un indicateur relatif, pas une vraie probabilité de rétention (il faudrait un modèle
 // type FSRS pour ça) — mais il donne une tendance fiable et cohérente dans le temps.
 // Note : la maîtrise est calculée par CARTE, pas par sens de révision. Si une carte est révisée
 // tantôt terme→définition, tantôt définition→terme, un seul intervalle/facteur de facilité est
 // mémorisé pour les deux sens : une carte jugée maîtrisée dans un sens est donc automatiquement
 // considérée maîtrisée dans l'autre. Il n'y a pas de suivi séparé par sens de révision.
-const MASTERY_CAP_DAYS = 17;
+const MASTERY_CAP_DAYS = 60;
 // Cohérence maîtrise / fréquence : la maîtrise suit l'intervalle de révision, mais une carte EN RETARD
 // (échéance dépassée) perd une part de sa maîtrise, proportionnelle au retard, jusqu'à la moitié
 // lorsque le retard égale l'intervalle. (Mettre OVERDUE_DECAY à 0 pour désactiver.)
@@ -948,13 +956,13 @@ function masteryPct(card){
   return Math.max(0, Math.min(100, Math.round(effectiveInterval(card) / MASTERY_CAP_DAYS * 100)));
 }
 function deckMasteryPct(deckId){
-  const arr = cardsForDeck(deckId);
+  const arr = cardsForDeck(deckId).filter(c => !c.excluded);
   if(arr.length === 0) return null;
   return Math.round(arr.reduce((s,c)=>s+masteryPct(c),0) / arr.length);
 }
 
 function folderMasteryPct(deckIds){
-  const arr = deckIds.flatMap(id => cardsForDeck(id));
+  const arr = deckIds.flatMap(id => cardsForDeck(id)).filter(c => !c.excluded);
   if(arr.length === 0) return null;
   return Math.round(arr.reduce((s,c)=>s+masteryPct(c),0) / arr.length);
 }
@@ -966,7 +974,8 @@ function folderMasteryPct(deckIds){
 function snapshotToday(){
   const t = todayStr();
   const allCards = Object.values(cards);
-  const avgMastery = allCards.length ? Math.round(allCards.reduce((s,c)=>s+masteryPct(c),0)/allCards.length) : 0;
+  const counted = allCards.filter(c => !c.excluded);
+  const avgMastery = counted.length ? Math.round(counted.reduce((s,c)=>s+masteryPct(c),0)/counted.length) : 0;
   const entry = dailyStats[t] || { reviews: 0, byDeck: {} };
   entry.reviews = entry.reviews || 0;
   entry.totalCards = allCards.length;
@@ -974,9 +983,10 @@ function snapshotToday(){
   entry.byDeck = entry.byDeck || {};
   Object.values(decks).forEach(d => {
     const arr = cardsForDeck(d.id);
-    const m = arr.length ? Math.round(arr.reduce((s,c)=>s+masteryPct(c),0)/arr.length) : 0;
+    const inc = arr.filter(c => !c.excluded);
+    const m = inc.length ? Math.round(inc.reduce((s,c)=>s+masteryPct(c),0)/inc.length) : 0;
     const prevReviews = (entry.byDeck[d.id] && entry.byDeck[d.id].reviews) || 0;
-    entry.byDeck[d.id] = { reviews: prevReviews, totalCards: arr.length, avgMastery: m };
+    entry.byDeck[d.id] = { reviews: prevReviews, totalCards: arr.length, masteryCards: inc.length, avgMastery: m };
   });
   dailyStats[t] = entry;
   persistDaily();
@@ -1022,9 +1032,11 @@ function lastNDaysSeries(n, deckIds){
         reviews = deckIds.reduce((s,id)=> s + ((entry.byDeck && entry.byDeck[id] && entry.byDeck[id].reviews) || 0), 0);
         if(sub.length){
           totalCards = sub.reduce((s,e)=>s+(e.totalCards||0),0);
-          const withCards = sub.filter(e=>e.totalCards>0);
-          const cardSum = withCards.reduce((s,e)=>s+e.totalCards,0);
-          avgMastery = cardSum ? Math.round(withCards.reduce((s,e)=>s+e.avgMastery*e.totalCards,0) / cardSum) : lastMastery;
+          // anciens historiques sans masteryCards : on pondère par totalCards
+          const weight = e => e.masteryCards ?? e.totalCards ?? 0;
+          const withCards = sub.filter(e=>weight(e)>0);
+          const cardSum = withCards.reduce((s,e)=>s+weight(e),0);
+          avgMastery = cardSum ? Math.round(withCards.reduce((s,e)=>s+e.avgMastery*weight(e),0) / cardSum) : lastMastery;
         }
       }
     }
@@ -1622,7 +1634,7 @@ function renderDeck(){
         <p class="back">${renderMarkupInline(c.back)}</p>
       </div>
       <div class="side">
-        <span class="mastery-badge ${c.interval?'':'new'}">${c.interval ? m+'%' : 'neuf'}</span>
+        <span class="mastery-badge ${c.interval||c.lastAnsweredAt?'':'new'}">${c.interval||c.lastAnsweredAt ? m+'%' : 'neuf'}</span>
         <button class="star-toggle ${c.important?'active':''}" data-act="star" aria-label="Marquer comme importante" title="Marquer comme importante">${c.important ? '★' : '☆'}</button>
       </div>
     `;
@@ -1839,10 +1851,11 @@ function importAllData(file){
 
 /* ================= étude ================= */
 // Sens "étoilées" — une carte importante est apprise d'abord en terme → définition ; dès qu'elle est
-// maîtrisée (≥80 %), elle passe en définition → terme (card.starDir = 'dt'), son suivi redémarre
+// maîtrisée (intervalle d'au moins 30 jours), elle passe en définition → terme (card.starDir = 'dt'), son suivi redémarre
 // (voir gradeCurrentCard), et elle y reste. Les cartes non importantes : toujours terme → définition.
-function starNeedsTransition(c){ return !!c && !!c.important && c.starDir !== 'dt' && masteryPct(c) >= 80; }
-function starReversed(c){ return !!c && !!c.important && (c.starDir === 'dt' || masteryPct(c) >= 80); }
+const STAR_INTERVAL_DAYS = 30;
+function starNeedsTransition(c){ return !!c && !!c.important && c.starDir !== 'dt' && (c.interval || 0) >= STAR_INTERVAL_DAYS; }
+function starReversed(c){ return !!c && !!c.important && (c.starDir === 'dt' || (c.interval || 0) >= STAR_INTERVAL_DAYS); }
 // État "redémarré" : intervalle et répétitions à zéro, facteur de facilité conservé.
 function restartedCard(c){ return { ...c, interval:0, repetition:0, due: todayStr(), starDir:'dt' }; }
 
@@ -2177,7 +2190,7 @@ document.getElementById('reviewDirStar').addEventListener('change', syncDirStarS
 function cardIdsForScope(deckIds, force, importantOnly, star){
   let pool = deckIds.flatMap(id => cardsForDeck(id));
   if(importantOnly) pool = pool.filter(c => c.important);
-  // Sens "étoilées" : une carte importante maîtrisée (≥80 %) en terme → définition est proposée
+  // Sens "étoilées" : une carte importante maîtrisée (intervalle ≥ 30 jours) en terme → définition est proposée
   // même si elle n'est pas due, pour passer au sens définition → terme.
   return (force ? pool : pool.filter(c => isDue(c) || (star && !c.excluded && starNeedsTransition(c)))).map(c => c.id);
 }
@@ -2784,7 +2797,7 @@ function renderStatsFor(scope){
     ? deckIds.reduce((s,id)=> s + ((todayEntry && todayEntry.byDeck && todayEntry.byDeck[id] && todayEntry.byDeck[id].reviews) || 0), 0)
     : ((todayEntry && todayEntry.reviews) || 0);
   const streak = computeStreak(deckIds);
-  const masteredCount = cardsInScope.filter(c => masteryPct(c) >= 80).length;
+  const masteredCount = cardsInScope.filter(c => !c.excluded && masteryPct(c) >= 80).length;
 
   let title = 'Statistiques';
   let breakdownHTML = '';
